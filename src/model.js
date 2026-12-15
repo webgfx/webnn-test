@@ -5,7 +5,9 @@ const path = require('path');
 const fs = require('fs');
 
 const ALL_DEVICES = ['cpu', 'gpu', 'npu'];
-const SAMPLES_URL = 'https://webmachinelearning.github.io/webnn-samples/';
+// WEBNN_SAMPLES_URL points the samples at another deployment, e.g. a local `npm start` server.
+const SAMPLES_URL = (process.env.WEBNN_SAMPLES_URL || 'https://webmachinelearning.github.io/webnn-samples/')
+  .replace(/\/?$/, '/');
 const PREVIEW_URL = 'https://microsoft.github.io/webnn-developer-preview/demos/';
 const MINUTE = 60000;
 const DEFAULT_CASE_TIMEOUT = 10 * MINUTE;

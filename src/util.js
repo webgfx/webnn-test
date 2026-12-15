@@ -399,6 +399,8 @@ async function launchBrowser() {
    const launchOptions = {
        headless: false,
        args: args,
+       // Local sample servers (vite basic-ssl) use self-signed certificates.
+       ignoreHTTPSErrors: !!process.env.WEBNN_SAMPLES_URL,
        ignoreDefaultArgs: ['--disable-component-extensions-with-background-pages']
    };
 

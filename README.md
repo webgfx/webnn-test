@@ -118,6 +118,10 @@ node src/main.js --config config/model-full.json
 node src/main.js --suite model --list
 ```
 
+Set `WEBNN_SAMPLES_URL` to test another deployment of the samples instead of
+GitHub Pages, for example a local `npm start` server of a webnn-samples checkout.
+Its self-signed HTTPS certificate is accepted.
+
 | Case | Sample | Devices | Variants (default first) |
 |---|---|---|---|
 | `lenet` | LeNet digit recognition | cpu, gpu | - |
