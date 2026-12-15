@@ -329,7 +329,7 @@ ${content}
             // Try to find NPU devices from PnP entities.
             // Common potential names: "Intel(R) AI Boost", "LNP", "NPU"
             // We use word boundary \bNPU\b to avoid matching "Input" (which contains "npu")
-            const cmd = 'powershell -c "Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -match \'\\\\bNPU\\\\b|AI Boost|Hexagon|Movidius\' } | Sort-Object -Property DriverDate -Descending | Select-Object DeviceName, DriverVersion, DeviceID, @{N=\'DriverDate\';E={if($_.DriverDate){([datetime]$_.DriverDate).ToString(\'yyyy/MM/dd\')}}} | ConvertTo-Json -Compress"';
+            const cmd = 'powershell -c "Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceName -match \'\\bNPU\\b|AI Boost|Hexagon|Movidius\' } | Sort-Object -Property DriverDate -Descending | Select-Object DeviceName, DriverVersion, DeviceID, @{N=\'DriverDate\';E={if($_.DriverDate){([datetime]$_.DriverDate).ToString(\'yyyy/MM/dd\')}}} | ConvertTo-Json -Compress"';
             const output = execSync(cmd, { encoding: 'utf8', timeout: 15000 }).trim();
             if (output) {
                 let npu = null;
@@ -399,6 +399,8 @@ async function launchBrowser() {
    const launchOptions = {
        headless: false,
        args: args,
+       // Local sample servers (vite basic-ssl) use self-signed certificates.
+       ignoreHTTPSErrors: !!process.env.WEBNN_SAMPLES_URL,
        ignoreDefaultArgs: ['--disable-component-extensions-with-background-pages']
    };
 
@@ -435,7 +437,8 @@ async function launchBrowser() {
        console.error(`[Error] Failed to launch persistent context: ${e.message}`);
        console.log('[Warning]  Falling back to standard launch (fresh profile)...');
        browser = await chromium.launch(launchOptions);
-       context = await browser.newContext();
+       // ignoreHTTPSErrors is a context option, so chromium.launch() does not apply it.
+       context = await browser.newContext({ ignoreHTTPSErrors: launchOptions.ignoreHTTPSErrors });
        page = await context.newPage();
    }
 

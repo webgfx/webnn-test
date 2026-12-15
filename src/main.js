@@ -165,9 +165,19 @@ Examples:
   let globalExtraArgs = getArg('--browser-arg');
   if (os.platform() === 'win32' && process.env.LIST_MODE !== 'true') {
       try {
-          const sdk = resolveWindowsAppSdk();
-          process.env.WEBNN_EXPECTED_SDK_PATH = sdk.InstallLocation;
-          console.log(`[SDK] Selected ${sdk.Name} ${sdk.Version}: ${sdk.InstallLocation}`);
+          // WEBNN_ORT_PATH selects a development ONNX Runtime folder instead of a Windows App SDK.
+          const ortPath = process.env.WEBNN_ORT_PATH;
+          if (ortPath) {
+              if (!fs.existsSync(path.join(ortPath, 'onnxruntime.dll'))) {
+                  throw new Error(`WEBNN_ORT_PATH ${ortPath} does not contain onnxruntime.dll`);
+              }
+              process.env.WEBNN_EXPECTED_SDK_PATH = ortPath;
+              console.log(`[SDK] Using ONNX Runtime from WEBNN_ORT_PATH: ${ortPath}`);
+          } else {
+              const sdk = resolveWindowsAppSdk();
+              process.env.WEBNN_EXPECTED_SDK_PATH = sdk.InstallLocation;
+              console.log(`[SDK] Selected ${sdk.Name} ${sdk.Version}: ${sdk.InstallLocation}`);
+          }
           globalExtraArgs = `${globalExtraArgs || ''} --enable-features=WebNNOnnxRuntime`.trim();
       } catch (error) {
           console.error(`[SDK] ${error.message}`);
