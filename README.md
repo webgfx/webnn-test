@@ -290,6 +290,10 @@ Selection uses Chromium's `--webnn-ort-library-path-for-testing` override with
 loaded `onnxruntime.dll` path and fails if it cannot confirm the selected runtime.
 This selects the ONNX Runtime library; EP packages remain selected by the browser.
 
+Set `WEBNN_ORT_PATH` to a folder containing `onnxruntime.dll` (for example a
+development build) to use it instead of a Windows App SDK package. The run stops
+if the folder has no `onnxruntime.dll`, and the loaded path is verified the same way.
+
 ## Browser Arguments
 
 Pass extra arguments to the browser launch sequence using `--browser-arg`:
