@@ -11,7 +11,10 @@ const {
     checkFaceLandmarks,
     checkFaceMatches,
     checkStyleBuilds,
+    parseStyleBuild,
     checkImageStats,
+    checkNotFlat,
+    checkStructure,
     checkGraphDataType,
     checkTextResponse,
     findRepeatedPhrase,
@@ -270,6 +273,10 @@ test('style transfer must build exactly the requested style once', () => {
     assert.throws(() => checkStyleBuilds(['starry-night', 'self-portrait'], 'self-portrait'), /Expected one self-portrait model build, got: starry-night, self-portrait/);
     assert.throws(() => checkStyleBuilds(['starry-night'], 'self-portrait'), /got: starry-night/);
     assert.throws(() => checkStyleBuilds([], 'bedroom'), /got: none/);
+    checkStyleBuilds(['bedroom', 'bedroom'], 'bedroom', 2);
+    assert.throws(() => checkStyleBuilds(['starry-night', 'bedroom'], 'bedroom', 2), /at most 2 bedroom model builds/);
+    assert.deepEqual(parseStyleBuild('- Model ID: starry-night -'), { style: 'starry-night', dataType: null });
+    assert.deepEqual(parseStyleBuild('- Model ID: starry-night, Data type: float16 -'), { style: 'starry-night', dataType: 'float16' });
 });
 
 test('top-1 label check matches case-insensitively and validates the probability', () => {
@@ -460,6 +467,16 @@ test('image and fraction checks reject blank output and out-of-band values', () 
     assert.ok(checkImageStats({ width: 10, height: 10, std: 40 }, 'Image'));
     assert.throws(() => checkImageStats({ width: 10, height: 10, std: 0.5 }, 'Image'), /looks blank/);
     assert.throws(() => checkImageStats({ width: 0, height: 10, std: 40 }, 'Image'), /empty/);
+    // A flat output plus one row of page background passes the std check but not checkNotFlat.
+    assert.ok(checkImageStats({ width: 380, height: 381, std: 12.63, dominant: 0.997 }, 'Stylized output'));
+    assert.throws(() => checkNotFlat({ width: 380, height: 381, std: 12.63, dominant: 0.997 }, 'Stylized output'),
+        /Stylized output is a flat colour \(99\.7% of pixels share one colour\)/);
+    assert.ok(checkNotFlat({ width: 380, height: 381, std: 40, dominant: 0.02 }, 'Stylized output'));
+    assert.throws(() => checkNotFlat(undefined, 'Stylized output'), /flat colour/);
+    assert.ok(checkStructure({ structure: 0.34 }, 'Stylized output'));
+    assert.throws(() => checkStructure({ structure: -0.09 }, 'Stylized output'),
+        /Stylized output does not follow the input image \(layout correlation -0\.09 < 0\.15\)/);
+    assert.throws(() => checkStructure({}, 'Stylized output'), /layout correlation NaN/);
     assert.equal(checkFraction('Foreground', 0.35, 0.05, 0.9), 0.35);
     assert.throws(() => checkFraction('Foreground', 0.99, 0.05, 0.9), /Foreground 99\.0% is outside 5\.0%-90\.0%/);
     assert.throws(() => checkFraction('Foreground', NaN, 0.05, 0.9), /outside/);

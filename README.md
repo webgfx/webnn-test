@@ -124,16 +124,16 @@ Its self-signed HTTPS certificate is accepted.
 
 | Case | Sample | Devices | Variants (default first) |
 |---|---|---|---|
-| `lenet` | LeNet digit recognition | cpu, gpu | - |
-| `segmentation` | Semantic Segmentation (DeepLab V3 MobileNet V2) | cpu, gpu | - |
-| `style` | Fast Style Transfer | cpu, gpu | 9 styles: `starry-night`, `self-portrait`, `bedroom`, ... |
+| `lenet` | LeNet digit recognition | cpu, gpu, npu | `fp32` (`fp16` on NPU), `fp16` |
+| `segmentation` | Semantic Segmentation (DeepLab V3 MobileNet V2) | cpu, gpu, npu | `fp32` (`fp16` on NPU), `fp16` |
+| `style` | Fast Style Transfer | cpu, gpu, npu | 9 styles, each float32 (`<style>`) and float16 (`<style>-fp16`): `starry-night` (`starry-night-fp16` on NPU), `self-portrait`, `bedroom`, ... |
 | `od` | Object Detection | cpu, gpu, npu | `tinyyolov2-fp32` (`tinyyolov2-fp16` on NPU), `ssdmobilenetv1-fp32`/`-fp16` |
 | `ic-sample` | Image Classification | cpu, gpu, npu | `mobilenet-fp32` (`mobilenet-fp16` on NPU), `mobilenet-uint8`, `squeezenet-fp32`, `resnet50v2-*`, `resnet50v1-fp16`, `efficientnet-fp16` |
 | `nsnet2` | Noise Suppression (NSNet2) | cpu, gpu | - |
 | `rnnoise` | Noise Suppression (RNNoise) | cpu, gpu | - |
 | `selfie` | Selfie Segmentation | cpu, gpu, npu | `general-fp16`, `general-fp32`, `landscape-fp16`, `landscape-fp32` |
-| `fld` | Facial Landmark Detection | cpu, gpu | - |
-| `fr` | Face Recognition | cpu, gpu | - |
+| `fld` | Facial Landmark Detection | cpu, gpu, npu | `fp32` (`fp16` on NPU), `fp16` |
+| `fr` | Face Recognition | cpu, gpu, npu | `fp32` (`fp16` on NPU), `fp16` |
 | `ic` | Preview Image Classification | cpu, gpu, npu | `resnet-50`, `mobilenet-v2`, `efficientnet-lite4` |
 | `sam` | Preview Segment Anything | cpu, gpu, npu | `sam_b`, `sam_b_int8` |
 | `whisper` | Preview Whisper Base | cpu, gpu, npu | `float16`, `float32` |
@@ -167,14 +167,15 @@ What each case verifies, beyond the page reporting timings:
   all 4 search faces matched to distinct target faces).
 - Segmentation and images (`segmentation`, `selfie`, `style`, `sam`, `sdxl`,
   `sd15`, `sdturbo`, `zimage`): the output is not blank, the `person` class is
-  present, the foreground/mask covers a plausible area, or the style changed the image.
+  present, the foreground/mask covers a plausible area, or the style changed the image
+  while keeping the input's layout and not collapsing to a flat colour.
 - Audio (`nsnet2`, `rnnoise`): the denoised audio keeps the input's duration and
   speech envelope while removing energy.
 - Text (`phi`): a non-degenerate response that answers "What is 2 + 2?" (`qwen2`
   is only checked for a coherent response).
-- Data types (`ic-sample`, `od`, `selfie`): the graph's constants include the
-  selected data type, so a sample that ignores the selection fails instead of
-  silently running another precision.
+- Data types (`ic-sample`, `od`, `selfie`, `lenet`, `segmentation`, `style`, `fld`,
+  `fr`): the graph's constants include the selected data type, so a sample that
+  ignores the selection fails instead of silently running another precision.
 - Previews: `[WebNN:Perf]` entries prove sessions and inference ran on WebNN with
   the requested device, so a silent fallback to WASM or WebGPU fails.
 

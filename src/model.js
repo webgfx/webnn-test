@@ -226,10 +226,17 @@ function parseDetections(texts) {
 }
 
 // Style transfer must build exactly the requested style once (no redundant default-style build).
-function checkStyleBuilds(builds, expectedStyle) {
-  if (builds.length !== 1 || builds[0] !== expectedStyle) {
-    throw new Error(`Expected one ${expectedStyle} model build, got: ${builds.join(', ') || 'none'}`);
+// Selecting a data type other than the device's preferred one rebuilds the same style once more.
+function checkStyleBuilds(builds, expectedStyle, maxBuilds = 1) {
+  if (builds.length < 1 || builds.length > maxBuilds || builds.some(build => build !== expectedStyle)) {
+    throw new Error(`Expected ${maxBuilds > 1 ? `at most ${maxBuilds}` : 'one'} ${expectedStyle} model build${maxBuilds > 1 ? 's' : ''}, got: ${builds.join(', ') || 'none'}`);
   }
+}
+
+// "- Model ID: starry-night -" (before data type support) or "- Model ID: starry-night, Data type: float16 -".
+function parseStyleBuild(text) {
+  const match = /- Model ID: ([^\s,]+)(?:, Data type: (\S+))? -/.exec(text || '');
+  return match ? { style: match[1], dataType: match[2] || null } : null;
 }
 
 // Canvas ignores non-finite coordinates, so such draws are counted separately and fail the case.
@@ -333,6 +340,25 @@ function checkImageStats(stats, name, minStd = 5) {
   if (!stats || !(stats.width > 0 && stats.height > 0)) throw new Error(`${name} is empty`);
   if (!(stats.std >= minStd)) {
     throw new Error(`${name} looks blank (luma std ${Number(stats.std).toFixed(2)} < ${minStd})`);
+  }
+  return stats;
+}
+
+// A screenshot can include a row of page background, so a single-colour output can still pass the
+// luma std check; also require that no one colour covers most of the image.
+function checkNotFlat(stats, name, maxDominant = 0.9) {
+  if (!(stats && stats.dominant < maxDominant)) {
+    throw new Error(`${name} is a flat colour (${(Number(stats && stats.dominant) * 100).toFixed(1)}% of pixels share one colour)`);
+  }
+  return stats;
+}
+
+// Style transfer keeps the scene's layout, so the output's coarse luma correlates with the input's
+// (all 9 styles measured 0.35-0.95 on CPU, NPU and DirectML GPU); a broken float16 graph's noise or
+// stripes do not (-0.43 to -0.09 on LiteRT GPU).
+function checkStructure(stats, name, minCorrelation = 0.15) {
+  if (!(stats && stats.structure >= minCorrelation)) {
+    throw new Error(`${name} does not follow the input image (layout correlation ${Number(stats && stats.structure).toFixed(2)} < ${minCorrelation})`);
   }
   return stats;
 }
@@ -464,17 +490,33 @@ async function analyzeImagesInPage({ a, b, alpha }) {
   const width = first.width, height = first.height, count = width * height;
   const p = pixels(first, width, height);
   let sum = 0, sum2 = 0;
+  // Pixels per colour (quantized to 5 bits per channel), for the dominant colour share.
+  const colours = new Map();
+  let dominantCount = 0;
   for (let i = 0; i < p.length; i += 4) {
     const luma = 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2];
     sum += luma;
     sum2 += luma * luma;
+    const key = ((p[i] >> 3) << 10) | ((p[i + 1] >> 3) << 5) | (p[i + 2] >> 3);
+    const n = (colours.get(key) || 0) + 1;
+    colours.set(key, n);
+    if (n > dominantCount) dominantCount = n;
   }
   const mean = sum / count;
-  const result = { width, height, mean, std: Math.sqrt(Math.max(0, sum2 / count - mean * mean)) };
+  const result = { width, height, mean, std: Math.sqrt(Math.max(0, sum2 / count - mean * mean)), dominant: dominantCount / count };
   if (b) {
     const q = pixels(await load(b), width, height);
     let changed = 0, brighter = 0, overlay = 0;
+    // Mean luma per cell of a GRID x GRID grid of both images, for their structure correlation.
+    const GRID = 16;
+    const cellA = new Float64Array(GRID * GRID), cellB = new Float64Array(GRID * GRID), cellN = new Float64Array(GRID * GRID);
     for (let i = 0; i < p.length; i += 4) {
+      const pixel = i / 4;
+      const cell = Math.min(GRID - 1, Math.floor(Math.floor(pixel / width) * GRID / height)) * GRID +
+        Math.min(GRID - 1, Math.floor((pixel % width) * GRID / width));
+      cellA[cell] += 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2];
+      cellB[cell] += 0.299 * q[i] + 0.587 * q[i + 1] + 0.114 * q[i + 2];
+      cellN[cell]++;
       if (Math.abs(p[i] - q[i]) + Math.abs(p[i + 1] - q[i + 1]) + Math.abs(p[i + 2] - q[i + 2]) >= 24) changed++;
       const delta = (0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2]) -
         (0.299 * q[i] + 0.587 * q[i + 1] + 0.114 * q[i + 2]);
@@ -488,6 +530,26 @@ async function analyzeImagesInPage({ a, b, alpha }) {
     result.changed = changed / count;
     result.brighter = brighter / count;
     if (alpha) result.overlay = overlay / count;
+    // Pearson correlation of the cell means: a valid style transfer keeps the scene layout.
+    let ma = 0, mb = 0, cells = 0;
+    for (let c = 0; c < cellN.length; c++) {
+      if (!cellN[c]) continue;
+      cellA[c] /= cellN[c];
+      cellB[c] /= cellN[c];
+      ma += cellA[c];
+      mb += cellB[c];
+      cells++;
+    }
+    ma /= cells;
+    mb /= cells;
+    let sab = 0, saa = 0, sbb = 0;
+    for (let c = 0; c < cellN.length; c++) {
+      if (!cellN[c]) continue;
+      sab += (cellA[c] - ma) * (cellB[c] - mb);
+      saa += (cellA[c] - ma) ** 2;
+      sbb += (cellB[c] - mb) ** 2;
+    }
+    result.structure = saa > 0 && sbb > 0 ? sab / Math.sqrt(saa * sbb) : 0;
   }
   return result;
 }
@@ -609,6 +671,14 @@ const STYLE_VARIANTS = {
   'wheatfield_with_crows': 'Wheatfield with Crows'
 };
 
+// Samples with a Float32/Float16 selection and no model choice. Deployments from before
+// webnn-samples#342 have no data type selection and only run float32.
+const FLOAT_VARIANTS = {
+  'fp32': { label: 'float32', dataType: 'float32' },
+  'fp16': { label: 'float16', dataType: 'float16' }
+};
+const FLOAT_DEFAULT_VARIANT = { default: 'fp32', npu: 'fp16' };
+
 // Counts the data types of the constants (weights) every WebNN graph is built from, so a sample
 // that ignores its data type selection is caught. Handles constant(descriptor, buffer) and the
 // scalar constant(type, value) overload.
@@ -638,23 +708,31 @@ class ModelRunner extends WebNNRunner {
         name: 'LeNet Digit Recognition',
         url: `${SAMPLES_URL}lenet/`,
         type: 'sample',
-        devices: ['cpu', 'gpu'],
+        devices: ALL_DEVICES,
+        variants: FLOAT_VARIANTS,
+        defaultVariant: FLOAT_DEFAULT_VARIANT,
         func: this.runModelLenet
       },
       'segmentation': {
         name: 'Semantic Segmentation (DeepLab V3 MobileNet V2)',
         url: `${SAMPLES_URL}semantic_segmentation/`,
         type: 'sample',
-        devices: ['cpu', 'gpu'],
+        devices: ALL_DEVICES,
+        variants: FLOAT_VARIANTS,
+        defaultVariant: FLOAT_DEFAULT_VARIANT,
         func: this.runModelSemanticSegmentation
       },
       'style': {
         name: 'Fast Style Transfer',
         url: `${SAMPLES_URL}style_transfer/`,
         type: 'sample',
-        devices: ['cpu', 'gpu'],
-        variants: Object.fromEntries(Object.entries(STYLE_VARIANTS).map(([id, label]) => [id, { label }])),
-        defaultVariant: 'starry-night',
+        devices: ALL_DEVICES,
+        // "<style>" runs float32 and "<style>-fp16" float16.
+        variants: Object.fromEntries(Object.entries(STYLE_VARIANTS).flatMap(([id, label]) => [
+          [id, { label: `${label} / float32`, style: id, dataType: 'float32' }],
+          [`${id}-fp16`, { label: `${label} / float16`, style: id, dataType: 'float16' }]
+        ])),
+        defaultVariant: { default: 'starry-night', npu: 'starry-night-fp16' },
         func: this.runModelStyleTransfer
       },
       'od': {
@@ -662,11 +740,11 @@ class ModelRunner extends WebNNRunner {
         url: `${SAMPLES_URL}object_detection/`,
         type: 'sample',
         devices: ALL_DEVICES,
-        // NPU only offers float16.
+        // The samples hide float32 on an NPU that supports float16, so float32 variants SKIP there.
         variants: {
-          'tinyyolov2-fp32': { label: 'Tiny YOLO V2 / float32', model: 'tinyyolov2', dataType: 'float32', devices: ['cpu', 'gpu'] },
+          'tinyyolov2-fp32': { label: 'Tiny YOLO V2 / float32', model: 'tinyyolov2', dataType: 'float32' },
           'tinyyolov2-fp16': { label: 'Tiny YOLO V2 / float16', model: 'tinyyolov2', dataType: 'float16' },
-          'ssdmobilenetv1-fp32': { label: 'SSD MobileNet V1 / float32', model: 'ssdmobilenetv1', dataType: 'float32', devices: ['cpu', 'gpu'] },
+          'ssdmobilenetv1-fp32': { label: 'SSD MobileNet V1 / float32', model: 'ssdmobilenetv1', dataType: 'float32' },
           'ssdmobilenetv1-fp16': { label: 'SSD MobileNet V1 / float16', model: 'ssdmobilenetv1', dataType: 'float16' }
         },
         defaultVariant: { default: 'tinyyolov2-fp32', npu: 'tinyyolov2-fp16' },
@@ -679,12 +757,12 @@ class ModelRunner extends WebNNRunner {
         type: 'sample',
         devices: ALL_DEVICES,
         variants: {
-          'mobilenet-fp32': { label: 'MobileNet V2 / float32', model: 'mobilenet', dataType: 'float32', devices: ['cpu', 'gpu'] },
+          'mobilenet-fp32': { label: 'MobileNet V2 / float32', model: 'mobilenet', dataType: 'float32' },
           'mobilenet-fp16': { label: 'MobileNet V2 / float16', model: 'mobilenet', dataType: 'float16' },
           'mobilenet-uint8': { label: 'MobileNet V2 / uint8', model: 'mobilenet', dataType: 'uint8', devices: ['cpu', 'gpu'] },
-          'squeezenet-fp32': { label: 'SqueezeNet / float32', model: 'squeezenet', dataType: 'float32', devices: ['cpu', 'gpu'] },
+          'squeezenet-fp32': { label: 'SqueezeNet / float32', model: 'squeezenet', dataType: 'float32' },
           // No squeezenet-fp16: the sample builds SqueezeNet without the selected data type (always float32).
-          'resnet50v2-fp32': { label: 'ResNet50 V2 / float32', model: 'resnet50v2', dataType: 'float32', devices: ['cpu', 'gpu'] },
+          'resnet50v2-fp32': { label: 'ResNet50 V2 / float32', model: 'resnet50v2', dataType: 'float32' },
           'resnet50v2-fp16': { label: 'ResNet50 V2 / float16', model: 'resnet50v2', dataType: 'float16' },
           'resnet50v1-fp16': { label: 'ResNet50 V1 / float16', model: 'resnet50v1', dataType: 'float16' },
           'efficientnet-fp16': { label: 'EfficientNet / float16', model: 'efficientnet', dataType: 'float16' }
@@ -729,7 +807,9 @@ class ModelRunner extends WebNNRunner {
         name: 'Facial Landmark Detection',
         url: `${SAMPLES_URL}facial_landmark_detection/`,
         type: 'sample',
-        devices: ['cpu', 'gpu'],
+        devices: ALL_DEVICES,
+        variants: FLOAT_VARIANTS,
+        defaultVariant: FLOAT_DEFAULT_VARIANT,
         expectedFaces: 2,
         func: this.runSampleFacialLandmarks
       },
@@ -737,7 +817,9 @@ class ModelRunner extends WebNNRunner {
         name: 'Face Recognition',
         url: `${SAMPLES_URL}face_recognition/`,
         type: 'sample',
-        devices: ['cpu', 'gpu'],
+        devices: ALL_DEVICES,
+        variants: FLOAT_VARIANTS,
+        defaultVariant: FLOAT_DEFAULT_VARIANT,
         expectedFaces: 4,
         func: this.runSampleFaceRecognition
       },
@@ -1061,14 +1143,54 @@ class ModelRunner extends WebNNRunner {
     return true;
   }
 
-  // scheme 'type': #cpu/#gpu/#npu; scheme 'backend': #webnn_cpu/#webnn_gpu.
+  // Deployments from before webnn-samples#342 have no NPU option in these samples: a SKIP, like
+  // float16 on pages without a data type selection. An option that exists but is disabled (e.g. the
+  // NPU was not detected) still fails in selectSampleDevice.
+  async skipIfNoSampleDevice(results, caseDef, device) {
+    const exists = await this.page.evaluate(ids => ids.some(id => !!document.getElementById(id)),
+      [`webnn_${device}`, device]);
+    if (exists) return false;
+    const reason = `The sample has no WebNN ${device.toUpperCase()} option`;
+    console.log(`[Skip] ${caseDef.name}: ${reason}`);
+    results.push(skipResult(caseDef, reason));
+    return true;
+  }
+
+  // scheme 'type': #cpu/#gpu/#npu; scheme 'backend': #webnn_cpu/#webnn_gpu where the page still has
+  // them (the audio samples and deployments from before webnn-samples#342), otherwise #cpu/#gpu/#npu.
   async selectSampleDevice(scheme, device) {
-    const id = scheme === 'backend' ? `webnn_${device}` : device;
+    let id = device;
+    if (scheme === 'backend' &&
+        await this.page.evaluate(legacyId => !!document.getElementById(legacyId), `webnn_${device}`)) {
+      id = `webnn_${device}`;
+    }
     if (!(await this.sampleOptionAvailable(id))) {
       throw new Error(`The sample does not offer WebNN ${device.toUpperCase()} (#${id})`);
     }
     await this.clickSampleOption(id);
     await this.waitForSampleIdle();
+  }
+
+  // For samples with an optional Float32/Float16 selection: selects the variant's data type once
+  // the device handler has picked its preferred one. Samples without the selection only run
+  // float32. Returns true (after pushing a SKIP) when the data type is not offered.
+  async selectOptionalSampleDataType(results, caseDef, variant, device) {
+    if (!variant || !variant.dataType) return false;
+    const hasDataTypes = await this.page.evaluate(() => !!document.getElementById('dataTypeBtns'));
+    if (!hasDataTypes) {
+      if (variant.dataType === 'float32') return false;
+      const reason = 'The sample has no data type selection (float32 only)';
+      console.log(`[Skip] ${caseDef.name}: ${reason}`);
+      results.push(skipResult(caseDef, reason));
+      return true;
+    }
+    if (await this.skipIfUnavailable(results, caseDef, variant.dataType, `${variant.dataType} on WebNN ${device.toUpperCase()}`)) return true;
+    if (!(await this.page.evaluate(id => document.getElementById(id)?.checked, variant.dataType))) {
+      // Switching rebuilds the graph; count only the constants of the new build.
+      if (await this.page.evaluate(() => !!window.__webnnConstantTypes)) await this.installGraphCapture();
+      await this.selectSampleDataType(variant.dataType);
+    }
+    return false;
   }
 
   // Selects a data type once the device handler has settled, and waits for the UI to apply it.
@@ -1215,10 +1337,12 @@ class ModelRunner extends WebNNRunner {
 
   // --- webnn-samples ---
 
-  async runModelLenet(results, caseDef) {
+  async runModelLenet(results, caseDef, variant) {
     const device = currentDevice();
     console.log(`Running sample test: ${caseDef.name} on ${device.toUpperCase()}`);
     await this.openSample(caseDef.url);
+    if (await this.skipIfNoSampleDevice(results, caseDef, device)) return;
+    await this.installGraphCapture();
 
     // The sample draws a random MNIST digit; pin Math.random so the expected class is known.
     const predictions = [];
@@ -1233,6 +1357,9 @@ class ModelRunner extends WebNNRunner {
       }, digit);
       if (index === 0) {
         await this.selectSampleDevice('backend', device);
+        // Selecting the device builds its preferred data type; let that finish before switching.
+        await expect(this.page.locator('#predict')).toBeEnabled({ timeout: 2 * MINUTE });
+        if (await this.selectOptionalSampleDataType(results, caseDef, variant, device)) return;
       } else {
         await this.page.locator('#next').click();
       }
@@ -1261,20 +1388,25 @@ class ModelRunner extends WebNNRunner {
     }
 
     console.log(`Got LeNet predictions: ${predictions.join(', ')}`);
+    const lenetConstants = variant ? await this.verifyGraphDataType(variant.dataType) : null;
     results.push(passResult(caseDef, caseDef.url,
-      `Predicted digits ${predictions.join(', ')}. ${times.build}, ${times.inference}`,
+      `Predicted digits ${predictions.join(', ')}.${lenetConstants ? ` Graph constants: ${lenetConstants}.` : ''} ${times.build}, ${times.inference}`,
       { subcases: { total: 2, passed: 2, failed: 0 } }));
   }
 
-  async runModelSemanticSegmentation(results, caseDef) {
+  async runModelSemanticSegmentation(results, caseDef, variant) {
     const device = currentDevice();
     console.log(`Running sample test: ${caseDef.name} on ${device.toUpperCase()}`);
     await this.openSample(caseDef.url);
+    if (await this.skipIfNoSampleDevice(results, caseDef, device)) return;
     await this.selectSampleDevice('backend', device);
+    if (await this.selectOptionalSampleDataType(results, caseDef, variant, device)) return;
+    await this.installGraphCapture();
     await this.resetSampleResult();
     await this.clickSampleOption('deeplabv3mnv2');
     const times = await this.waitForSampleResult();
     await this.page.waitForTimeout(500);
+    const constants = variant ? await this.verifyGraphDataType(variant.dataType) : 'n/a';
 
     // The renderer lists every class present in the segmentation map.
     const classes = await this.page.evaluate(() => [...document.querySelectorAll('.labels-wrapper .seg-label')]
@@ -1286,41 +1418,63 @@ class ModelRunner extends WebNNRunner {
 
     console.log(`Got Semantic Segmentation classes: ${classes.join(', ')}`);
     results.push(passResult(caseDef, caseDef.url,
-      `Classes: ${classes.join(', ')}. Load: ${times.load}, Build: ${times.build}, Inference: ${times.compute}`));
+      `Classes: ${classes.join(', ')}. Graph constants: ${constants}. Load: ${times.load}, Build: ${times.build}, Inference: ${times.compute}`));
   }
 
-  async runModelStyleTransfer(results, caseDef) {
+  async runModelStyleTransfer(results, caseDef, variant) {
     const device = currentDevice();
     console.log(`Running sample test: ${caseDef.name} on ${device.toUpperCase()}`);
     await this.openSample(caseDef.url);
+    if (await this.skipIfNoSampleDevice(results, caseDef, device)) return;
     // With no backend chosen the sample only records the clicked style, so selecting the backend
-    // afterwards builds just that style; the sample logs "- Model ID: <style> -" for each build.
-    await this.page.locator(`[id="${caseDef.variantId}"]`).click();
+    // afterwards builds just that style; the sample logs "- Model ID: <style>[, Data type: <type>] -"
+    // for each build.
+    const style = variant.style || caseDef.variantId;
+    await this.page.locator(`[id="${style}"]`).click();
     const builds = [];
     const buildListener = msg => {
-      const match = /- Model ID: (\S+) -/.exec(msg.text());
-      if (match) builds.push(match[1]);
+      const build = parseStyleBuild(msg.text());
+      if (build) builds.push(build);
     };
     this.page.on('console', buildListener);
     let times;
+    let rebuilt = false;
     try {
+      await this.installGraphCapture();
       await this.resetSampleResult();
       await this.selectSampleDevice('backend', device);
       times = await this.waitForSampleResult();
+      // Switching the data type rebuilds and reruns the style. That can finish before the selection
+      // settles, so clear the timings before switching and wait for the rebuild's own.
+      rebuilt = await this.page.evaluate(id => {
+        const input = document.getElementById(id);
+        return !!document.getElementById('dataTypeBtns') && !!input && !input.checked;
+      }, variant.dataType);
+      if (rebuilt) await this.resetSampleResult();
+      if (await this.selectOptionalSampleDataType(results, caseDef, variant, device)) return;
+      // selectOptionalSampleDataType reset the graph capture before switching.
+      if (rebuilt) times = await this.waitForSampleResult();
     } finally {
       this.page.removeListener('console', buildListener);
     }
-    checkStyleBuilds(builds, caseDef.variantId);
+    checkStyleBuilds(builds.map(build => build.style), style, rebuilt ? 2 : 1);
+    const lastBuild = builds[builds.length - 1];
+    if (lastBuild.dataType && lastBuild.dataType !== variant.dataType) {
+      throw new Error(`Expected a ${variant.dataType} build, the sample built ${lastBuild.dataType}`);
+    }
+    const constants = await this.verifyGraphDataType(variant.dataType);
     await this.page.waitForTimeout(500);
 
     const input = await this.screenshot('#inputCanvas');
     const output = await this.screenshot('#outputCanvas');
     const diff = await this.imageDiff(output, input);
     checkImageStats(diff, 'Stylized output');
+    checkNotFlat(diff, 'Stylized output');
+    checkStructure(diff, 'Stylized output');
     checkFraction('Pixels changed by the style', diff.changed, 0.2, 1);
 
     results.push(passResult(caseDef, caseDef.url,
-      `${(diff.changed * 100).toFixed(1)}% of pixels restyled. Load: ${times.load}, Build: ${times.build}, Inference: ${times.compute}`));
+      `${(diff.changed * 100).toFixed(1)}% of pixels restyled, layout correlation ${diff.structure.toFixed(2)}. Graph constants: ${constants}. Load: ${times.load}, Build: ${times.build}, Inference: ${times.compute}`));
   }
 
   async runModelObjectDetection(results, caseDef, variant) {
@@ -1457,38 +1611,46 @@ class ModelRunner extends WebNNRunner {
       `Foreground ${(foreground * 100).toFixed(1)}%. Graph constants: ${constants}. Load: ${times.load}, Build: ${times.build}, Inference: ${times.compute}`));
   }
 
-  async runSampleFacialLandmarks(results, caseDef) {
+  async runSampleFacialLandmarks(results, caseDef, variant) {
     const device = currentDevice();
     console.log(`Running sample test: ${caseDef.name} on ${device.toUpperCase()}`);
     await this.openSample(caseDef.url);
+    if (await this.skipIfNoSampleDevice(results, caseDef, device)) return;
     await this.selectSampleDevice('backend', device);
+    if (await this.selectOptionalSampleDataType(results, caseDef, variant, device)) return;
     await this.installCanvasCapture();
+    await this.installGraphCapture();
     await this.resetSampleResult();
     // Selecting the face detector starts the detect -> landmark pipeline.
     await this.clickSampleOption('ssdmobilenetv2face');
     const times = await this.waitForSampleResult();
     await this.page.waitForTimeout(500);
+    const constants = variant ? await this.verifyGraphDataType(variant.dataType) : 'n/a';
 
     const { faces, points } = checkFaceLandmarks((await this.readCanvasCalls()).outputCanvas, caseDef.expectedFaces);
     results.push(passResult(caseDef, caseDef.url,
-      `${faces} faces, ${points} landmarks. Load: ${times.load}, Build: ${times.build}, Inference: ${times.compute}`));
+      `${faces} faces, ${points} landmarks. Graph constants: ${constants}. Load: ${times.load}, Build: ${times.build}, Inference: ${times.compute}`));
   }
 
-  async runSampleFaceRecognition(results, caseDef) {
+  async runSampleFaceRecognition(results, caseDef, variant) {
     const device = currentDevice();
     console.log(`Running sample test: ${caseDef.name} on ${device.toUpperCase()}`);
     await this.openSample(caseDef.url);
+    if (await this.skipIfNoSampleDevice(results, caseDef, device)) return;
     await this.selectSampleDevice('backend', device);
+    if (await this.selectOptionalSampleDataType(results, caseDef, variant, device)) return;
     await this.installCanvasCapture();
+    await this.installGraphCapture();
     await this.resetSampleResult();
     await this.clickSampleOption('ssdmobilenetv2face');
     const times = await this.waitForSampleResult();
     await this.page.waitForTimeout(1000);
+    const constants = variant ? await this.verifyGraphDataType(variant.dataType) : 'n/a';
 
     const calls = await this.readCanvasCalls();
     const matches = checkFaceMatches(calls.targetCanvasShow, calls.searchCanvasShow, caseDef.expectedFaces);
     results.push(passResult(caseDef, caseDef.url,
-      `Recognized ${matches.length}/${caseDef.expectedFaces} faces (matches ${matches.join(', ')}). Load: ${times.load}, Build: ${times.build}, Inference: ${times.compute}`));
+      `Recognized ${matches.length}/${caseDef.expectedFaces} faces (matches ${matches.join(', ')}). Graph constants: ${constants}. Load: ${times.load}, Build: ${times.build}, Inference: ${times.compute}`));
   }
 
   // --- WebNN Developer Preview ---
@@ -2023,10 +2185,13 @@ module.exports = {
   checkFaceLandmarks,
   checkFaceMatches,
   checkStyleBuilds,
+  parseStyleBuild,
   findRepeatedPhrase,
   installCanvasCaptureInPage,
   trackContextCreationInPage,
   checkImageStats,
+  checkNotFlat,
+  checkStructure,
   checkGraphDataType,
   checkTextResponse,
   checkFraction,
