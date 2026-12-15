@@ -1144,12 +1144,16 @@ class ModelRunner extends WebNNRunner {
   }
 
   // Deployments from before webnn-samples#342 have no NPU option in these samples: a SKIP, like
-  // float16 on pages without a data type selection. An option that exists but is disabled (e.g. the
-  // NPU was not detected) still fails in selectSampleDevice.
+  // float16 on pages without a data type selection. Every deployment has CPU and GPU options, so a
+  // page without them (e.g. a wrong WEBNN_SAMPLES_URL) fails. An option that exists but is disabled
+  // (e.g. the NPU was not detected) still fails in selectSampleDevice.
   async skipIfNoSampleDevice(results, caseDef, device) {
     const exists = await this.page.evaluate(ids => ids.some(id => !!document.getElementById(id)),
       [`webnn_${device}`, device]);
     if (exists) return false;
+    if (device !== 'npu') {
+      throw new Error(`The page has no WebNN ${device.toUpperCase()} option (#webnn_${device} or #${device})`);
+    }
     const reason = `The sample has no WebNN ${device.toUpperCase()} option`;
     console.log(`[Skip] ${caseDef.name}: ${reason}`);
     results.push(skipResult(caseDef, reason));

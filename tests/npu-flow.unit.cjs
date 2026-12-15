@@ -204,6 +204,24 @@ test('a sample without an NPU option is a SKIP, not an ERROR', async () => {
     });
 });
 
+test('a page without a CPU or GPU option fails instead of skipping', async () => {
+    for (const device of ['cpu', 'gpu']) {
+        await withEnv({ DEVICE: device }, async () => {
+            // e.g. a 404 page from a wrong WEBNN_SAMPLES_URL.
+            const runner = new ModelRunner(fakeBackendSamplePage({ ids: [] }));
+            for (const [key, method] of [['lenet', 'runModelLenet'], ['segmentation', 'runModelSemanticSegmentation'],
+                ['style', 'runModelStyleTransfer'], ['fld', 'runSampleFacialLandmarks'], ['fr', 'runSampleFaceRecognition']]) {
+                const [item] = expandModelCases(runner.models, { filter: key, device });
+                const results = [];
+                await assert.rejects(runner[method](results, item.caseDef, item.caseDef.variant),
+                    new RegExp(`The page has no WebNN ${device.toUpperCase()} option \\(#webnn_${device} or #${device}\\)`), key);
+                assert.deepEqual(results, [], key);
+            }
+            assert.deepEqual(runner.page.clicked, [], 'nothing was clicked');
+        });
+    }
+});
+
 test('a disabled NPU option still fails', async () => {
     await withEnv({ DEVICE: 'npu' }, async () => {
         const runner = new ModelRunner(fakeBackendSamplePage({ ids: ['cpu', 'gpu', 'npu'], disabled: ['npu'] }));
