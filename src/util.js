@@ -437,7 +437,8 @@ async function launchBrowser() {
        console.error(`[Error] Failed to launch persistent context: ${e.message}`);
        console.log('[Warning]  Falling back to standard launch (fresh profile)...');
        browser = await chromium.launch(launchOptions);
-       context = await browser.newContext();
+       // ignoreHTTPSErrors is a context option, so chromium.launch() does not apply it.
+       context = await browser.newContext({ ignoreHTTPSErrors: launchOptions.ignoreHTTPSErrors });
        page = await context.newPage();
    }
 
