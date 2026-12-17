@@ -376,6 +376,7 @@ After test execution completes, an HTML report is automatically generated with:
 
 - **WebNN Test Report Section**: Displays in attachments section at the bottom of the page with comprehensive test results
   - Runtime Information at the top lists ORT, Windows App SDK, and execution provider (EP) versions used by the run, with EP package and DLL versions when available; the text report includes the same snapshot
+  - On Windows, DLL inspection targets only the test browser's GPU process by its parent PID, regardless of test flags. If that process cannot be identified, the check reports an error instead of inspecting another browser.
   - Test execution summary (passed, failed, error, unknown counts)
   - Detailed results for each test case with status and timing
   - Color-coded status indicators for easy identification
