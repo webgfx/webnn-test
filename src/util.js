@@ -66,13 +66,15 @@ function killOwnBrowserProcesses(browserRootPid) {
 }
 
 // Find the browser root PID by looking for an msedge/chrome process whose parent
-// is the current Node process (i.e., Playwright spawned it).
+// is the current Node process (i.e., Playwright spawned it). The newest one wins, so a
+// browser that is still exiting after a restart is not picked.
 function findBrowserRootPid(processName = 'msedge.exe') {
     try {
         const tempScript = path.join(os.tmpdir(), `find-browser-${Date.now()}.ps1`);
         fs.writeFileSync(tempScript,
             `Get-CimInstance Win32_Process -Filter "Name='${processName}'" | ` +
             `Where-Object { $_.ParentProcessId -eq ${process.pid} } | ` +
+            `Sort-Object CreationDate -Descending | ` +
             `Select-Object -ExpandProperty ProcessId`, 'utf8');
         const output = execSync(`powershell -ExecutionPolicy Bypass -File "${tempScript}"`, {
             encoding: 'utf8', timeout: 10000
@@ -466,6 +468,7 @@ class WebNNRunner {
     this.epFlag = process.env.EP_FLAG === 'true';
     this.launchNewBrowser = null;
     this.browserRootPid = null;
+    this.browserProcessName = null;
   }
 
   // Ensure the page is available, recreating it if necessary
@@ -635,6 +638,10 @@ class WebNNRunner {
 
     console.log('[Info] Launching new browser...');
     const result = await this.launchNewBrowser();
+    if (this.browserProcessName) {
+        this.browserRootPid = findBrowserRootPid(this.browserProcessName);
+        if (this.browserRootPid) console.log(`[Info] Browser root PID: ${this.browserRootPid}`);
+    }
 
     let newBrowser, newContext, newPage;
 
@@ -666,36 +673,24 @@ class WebNNRunner {
 
     while (attempt <= MAX_RETRIES) {
         try {
-            // 1. Find GPU Process ID
-            // We use Get-CimInstance for better compatibility in pwsh/Modern Windows
-            // We filter for the specific flag '--webnn-ort-ignore-ep-blocklist' which we pass to the browser.
-            // This ensures we pick the correct process if multiple Chromiums are open.
-            const cmdFind = `Get-CimInstance Win32_Process -Filter "Name='${processName}'" | Select-Object ProcessId,CommandLine | ConvertTo-Json -Compress`;
+            // A restart clears the tracked PID; rediscover only a browser launched by this Node process.
+            if (!this.browserRootPid) this.browserRootPid = findBrowserRootPid(processName);
+            if (!this.browserRootPid) throw new Error('Test browser root PID not found; cannot identify its GPU process');
+
+            const cmdFind = `Get-CimInstance Win32_Process -Filter "Name='${processName}'" | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress`;
             // Increase maxBuffer just in case
             const stdout = execSync(cmdFind, { encoding: 'utf8', maxBuffer: 1024 * 1024, shell: 'powershell.exe' }).trim();
 
             if (!stdout) throw new Error(`Process ${processName} not found`);
 
-            let processes = [];
-            try {
-                const parsed = JSON.parse(stdout);
-                processes = Array.isArray(parsed) ? parsed : [parsed];
-            } catch(e) { /* Single object or parse error */ }
-
-            // Find valid GPU process
-            // Priority 1: Has our specific test flag (unambiguous)
-            let gpuProcess = processes.find(p => p.CommandLine && p.CommandLine.includes('--type=gpu-process') && p.CommandLine.includes('--webnn-ort-ignore-ep-blocklist'));
-
-            // Priority 2: Just has gpu-process (fallback)
-            if (!gpuProcess) {
-                console.log('[Warning] Could not find GPU process with specific test flags. Falling back to generic GPU process detection.');
-                gpuProcess = processes.find(p => p.CommandLine && p.CommandLine.includes('--type=gpu-process'));
-            }
+            const parsed = JSON.parse(stdout);
+            const processes = Array.isArray(parsed) ? parsed : [parsed];
+            const gpuProcess = processes.find(p =>
+                p.ParentProcessId === this.browserRootPid &&
+                p.CommandLine && p.CommandLine.includes('--type=gpu-process'));
 
             if (!gpuProcess) {
-                 // If no GPU process, maybe it hasn't started yet or running in single process mode?
-                 // But for WebNN/WebGL usually there is one.
-                 throw new Error('GPU process not found');
+                 throw new Error(`GPU process for test browser (root PID: ${this.browserRootPid}) not found`);
             }
 
             const pid = gpuProcess.ProcessId;
@@ -785,64 +780,6 @@ class WebNNRunner {
             }
         }
     }
-  }
-
-  async checkOnnxruntimeDlls_ListDlls(processName = 'chrome.exe', retries = 3) {
-    return new Promise((resolve) => {
-      console.log(`[Info] Checking for ONNX Runtime DLLs in ${processName} process... (Attempts remaining: ${retries + 1})`);
-
-      // Construct path to Listdlls64.exe in tools folder
-      // We use __dirname to be relative to src/util.js, going up to root then tools
-      const toolsPath = path.join(__dirname, '..', 'tools', 'Listdlls64.exe');
-
-      // Run Listdlls64.exe -v <processName> and filter for onnxruntime*.dll files
-      // Note: Using findstr on Windows with pattern matching for .dll files
-      // Use quotes around executable path to handle spaces
-      const command = `"${toolsPath}" -v ${processName} | findstr /i "onnxruntime.*\\.dll"`;
-
-      console.log(`Running command: ${command}`);
-      const { exec } = require('child_process');
-      exec(command, { encoding: 'utf8', timeout: 60000 }, async (error, stdout, stderr) => {
-        if (error) {
-           console.log(`[Warning] Error/No output checking ONNX Runtime DLLs: ${error.message}`);
-
-           if (retries > 0) {
-               console.log(`[Info] Retrying DLL check...`);
-               await new Promise(r => setTimeout(r, 2000));
-               resolve(this.checkOnnxruntimeDlls(processName, retries - 1));
-           } else {
-               resolve({ found: false, error: error.message });
-           }
-           return;
-        }
-
-        const output = stdout;
-        if (output && output.trim()) {
-           // Verify that we actually found .dll files, not just any text containing "onnxruntime"
-           // Filter out "Command line:" lines which Listdlls might print if they match the grep
-           const dllLines = output.trim().split('\n')
-               .filter(line => line.includes('.dll') && !line.trim().startsWith('Command line:'));
-
-           if (dllLines.length > 0) {
-               console.log(`[Success] ONNX Runtime DLL files found in ${processName} process:`);
-               const cleanOutput = dllLines.join('\n');
-               console.log(cleanOutput);
-               resolve({ found: true, dlls: cleanOutput, dllCount: dllLines.length });
-           } else {
-               if (retries > 0) {
-                   console.log(`[Info] No DLLs found in output, retrying...`);
-                   await new Promise(r => setTimeout(r, 2000));
-                   resolve(this.checkOnnxruntimeDlls(processName, retries - 1));
-               } else {
-                   resolve({ found: false, error: 'No onnxruntime DLLs found in output' });
-               }
-           }
-        } else {
-            console.log(`[Fail] No ONNX Runtime DLL files found in ${processName} process`);
-            resolve({ found: false, dlls: '', reason: 'No output from command' });
-        }
-      });
-    });
   }
 
   generateHtmlReport(testSuites, testCase, results, dllCheckResults = null, wallTime = null, sumOfTestTimes = null, baselineDirName = null, browserInfo = null, runtimeInfo = null) {

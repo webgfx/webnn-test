@@ -576,6 +576,7 @@ Examples:
                        currentRunner.launchNewBrowser = launchInstance;
                    }
                    if (browserRootPid) currentRunner.browserRootPid = browserRootPid;
+                   currentRunner.browserProcessName = getBrowserProcessName();
                    runner = currentRunner;
 
                    if (idx === 0) {
@@ -604,6 +605,8 @@ Examples:
                    } else {
                        runRes = await currentRunner.runModelTests(onFirstCaseComplete);
                    }
+                   // A mid-run restart replaces the browser; keep cleanup pointed at the live one.
+                   if (currentRunner.browserRootPid) browserRootPid = currentRunner.browserRootPid;
 
                    // Skipped cases never load ORT; empty runs still fail runtime verification.
                    const checkRuntime = runRes.length === 0 || runRes.some(r => r.result !== 'SKIP');
