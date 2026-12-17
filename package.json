@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node src/main.js",
     "test": "playwright test",
+    "test:unit": "node --test tests/*.unit.cjs",
     "test:wpt": "playwright test --project=chromium-canary -- --suite=wpt",
     "test:sample": "playwright test --project=chromium-canary -- --suite=sample",
     "test:preview": "playwright test --project=chromium-canary -- --suite=preview",

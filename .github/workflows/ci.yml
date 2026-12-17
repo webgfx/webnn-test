@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # PR runs share a group so new pushes cancel stale runs. Other runs get a
+  # unique group, so every push to main is validated and none waits or is
+  # replaced; a shared group would cancel a pending run even without
+  # cancel-in-progress.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate
+    # The harness targets Windows; report generation shells out to Windows tools.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Unit tests
+        run: npm run test:unit
+
+      # Loads every module, including src/main.js, without launching a browser.
+      - name: CLI smoke test
+        run: node src/main.js --help

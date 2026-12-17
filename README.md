@@ -5,7 +5,7 @@ This project contains automated tests for WebNN (Web Neural Network) using Playw
 ## Prerequisites
 
 1. **Browser**: Install Chrome or Microsoft Edge (stable, canary, dev, or beta)
-2. **Node.js**: Install Node.js (version 16 or higher)
+2. **Node.js**: Install Node.js (version 22 or higher)
 3. **Playwright**: Will be installed via npm
 
 ## Setup
@@ -200,7 +200,7 @@ in `finally`.
 
 The case is automatically included in `--suite model`, `--model-case`, `--list`,
 and reports; no separate Playwright project is needed. Add focused regression
-tests under `tests/` and run them with `node --test tests\*.unit.cjs`.
+tests under `tests/` and run them with `npm run test:unit`.
 
 Stem Separator separates `assets/test.wav` into drums, bass, other, and vocals,
 then validates the downloaded WAVs and checks that the stems add back up to the
@@ -414,3 +414,11 @@ start results/20251022143025.html
 # Open an iteration report
 start results/20251022143025_iter1.html
 ```
+
+## Continuous Integration
+
+`.github/workflows/ci.yml` runs on every pull request and on pushes to `main`. Its
+`Validate` job installs dependencies on a GitHub-hosted Windows runner, runs the
+unit tests (`npm run test:unit`), and checks that `node src/main.js --help` loads
+every module. It does not launch a browser or run WPT or model cases, which need
+WebNN-capable hardware, a Canary browser, and the Windows App SDK.
