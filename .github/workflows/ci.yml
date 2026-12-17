@@ -10,9 +10,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  # Keep every run on main so a breaking merge can be pinpointed.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  # PR runs share a group so new pushes cancel stale runs. Other runs get a
+  # unique group, so every push to main is validated and none waits or is
+  # replaced; a shared group would cancel a pending run even without
+  # cancel-in-progress.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   validate:
