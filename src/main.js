@@ -8,7 +8,7 @@ const { test, expect, chromium } = require('@playwright/test');
 
 const { WptRunner, getWptConformanceUrl, getWptTimeoutMs } = require('./wpt');
 const { ModelRunner } = require('./model');
-const { launchBrowser, killOwnBrowserProcesses, findBrowserRootPid, get_gpu_info, get_cpu_info, get_npu_info, formatTextResult, assertTestResults } = require('./util');
+const { launchBrowser, killOwnBrowserProcesses, findBrowserRootProcess, get_gpu_info, get_cpu_info, get_npu_info, formatTextResult, assertTestResults } = require('./util');
 const { getRuntimeInfo, runtimeInfoRows, resolveWindowsAppSdk, verifyWindowsAppSdk } = require('./runtime-info');
 
 // Helper to parse comma-separated lists
@@ -432,6 +432,7 @@ Examples:
   test.describe('WebNN Tests', () => {
       let browser, context, page;
       let browserRootPid = null;
+      let browserRootCreationDate = null;
       const launchInstance = async () => launchBrowser();
 
       test.afterAll(async () => {
@@ -530,9 +531,11 @@ Examples:
                    context = instance.context;
                    page = instance.page;
 
-                   // Track the browser root PID for targeted cleanup
+                   // Track the browser root identity for targeted cleanup and DLL checks
                    try {
-                       browserRootPid = findBrowserRootPid(getBrowserProcessName());
+                       const root = findBrowserRootProcess(getBrowserProcessName());
+                       browserRootPid = root?.pid || null;
+                       browserRootCreationDate = root?.creationDate || null;
                        if (browserRootPid) console.log(`[Info] Browser root PID: ${browserRootPid}`);
                    } catch (e) { /* best effort */ }
 
@@ -575,7 +578,8 @@ Examples:
                        currentRunner = new ModelRunner(page);
                        currentRunner.launchNewBrowser = launchInstance;
                    }
-                   if (browserRootPid) currentRunner.browserRootPid = browserRootPid;
+                   currentRunner.browserRootPid = browserRootPid;
+                   currentRunner.browserRootCreationDate = browserRootCreationDate;
                    currentRunner.browserProcessName = getBrowserProcessName();
                    runner = currentRunner;
 
@@ -606,7 +610,10 @@ Examples:
                        runRes = await currentRunner.runModelTests(onFirstCaseComplete);
                    }
                    // A mid-run restart replaces the browser; keep cleanup pointed at the live one.
-                   if (currentRunner.browserRootPid) browserRootPid = currentRunner.browserRootPid;
+                   if (currentRunner.browserRootPid) {
+                       browserRootPid = currentRunner.browserRootPid;
+                       browserRootCreationDate = currentRunner.browserRootCreationDate;
+                   }
 
                    // Skipped cases never load ORT; empty runs still fail runtime verification.
                    const checkRuntime = runRes.length === 0 || runRes.some(r => r.result !== 'SKIP');
