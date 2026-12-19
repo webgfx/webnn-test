@@ -65,24 +65,27 @@ function killOwnBrowserProcesses(browserRootPid) {
     }
 }
 
-// Find the browser root PID by looking for an msedge/chrome process whose parent
+// Find the browser root identity by looking for an msedge/chrome process whose parent
 // is the current Node process (i.e., Playwright spawned it). The newest one wins, so a
 // browser that is still exiting after a restart is not picked.
-function findBrowserRootPid(processName = 'msedge.exe') {
+function findBrowserRootProcess(processName = 'msedge.exe') {
     try {
         const tempScript = path.join(os.tmpdir(), `find-browser-${Date.now()}.ps1`);
         fs.writeFileSync(tempScript,
             `Get-CimInstance Win32_Process -Filter "Name='${processName}'" | ` +
             `Where-Object { $_.ParentProcessId -eq ${process.pid} } | ` +
             `Sort-Object CreationDate -Descending | ` +
-            `Select-Object -ExpandProperty ProcessId`, 'utf8');
+            `Select-Object -First 1 ProcessId,@{N='CreationDate';E={$_.CreationDate.ToUniversalTime().ToString('o')}} | ` +
+            `ConvertTo-Json -Compress`, 'utf8');
         const output = execSync(`powershell -ExecutionPolicy Bypass -File "${tempScript}"`, {
             encoding: 'utf8', timeout: 10000
         }).trim();
         try { fs.unlinkSync(tempScript); } catch (e) {}
         if (output) {
-            const pid = parseInt(output.split('\n')[0].trim(), 10);
-            if (!isNaN(pid)) return pid;
+            const root = JSON.parse(output);
+            if (Number.isInteger(root.ProcessId) && root.CreationDate) {
+                return { pid: root.ProcessId, creationDate: root.CreationDate };
+            }
         }
     } catch (e) { /* best effort */ }
     return null;
@@ -468,6 +471,7 @@ class WebNNRunner {
     this.epFlag = process.env.EP_FLAG === 'true';
     this.launchNewBrowser = null;
     this.browserRootPid = null;
+    this.browserRootCreationDate = null;
     this.browserProcessName = null;
   }
 
@@ -626,8 +630,9 @@ class WebNNRunner {
     if (this.browserRootPid) {
         console.log(`[Info] Killing browser process tree (PID: ${this.browserRootPid})...`);
         killOwnBrowserProcesses(this.browserRootPid);
-        this.browserRootPid = null;
     }
+    this.browserRootPid = null;
+    this.browserRootCreationDate = null;
 
     // Wait a bit to ensure process is fully gone
     await new Promise(resolve => setTimeout(resolve, 3000));
@@ -639,7 +644,9 @@ class WebNNRunner {
     console.log('[Info] Launching new browser...');
     const result = await this.launchNewBrowser();
     if (this.browserProcessName) {
-        this.browserRootPid = findBrowserRootPid(this.browserProcessName);
+        const root = findBrowserRootProcess(this.browserProcessName);
+        this.browserRootPid = root?.pid || null;
+        this.browserRootCreationDate = root?.creationDate || null;
         if (this.browserRootPid) console.log(`[Info] Browser root PID: ${this.browserRootPid}`);
     }
 
@@ -673,11 +680,16 @@ class WebNNRunner {
 
     while (attempt <= MAX_RETRIES) {
         try {
-            // A restart clears the tracked PID; rediscover only a browser launched by this Node process.
-            if (!this.browserRootPid) this.browserRootPid = findBrowserRootPid(processName);
+            // Only discover an untracked browser; never adopt a replacement for a stale identity.
+            if (!this.browserRootPid) {
+                const root = findBrowserRootProcess(processName);
+                this.browserRootPid = root?.pid || null;
+                this.browserRootCreationDate = root?.creationDate || null;
+            }
             if (!this.browserRootPid) throw new Error('Test browser root PID not found; cannot identify its GPU process');
+            if (!this.browserRootCreationDate) throw new Error('Test browser root creation time not recorded; cannot verify its GPU process');
 
-            const cmdFind = `Get-CimInstance Win32_Process -Filter "Name='${processName}'" | Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress`;
+            const cmdFind = `Get-CimInstance Win32_Process -Filter "Name='${processName}'" | Select-Object ProcessId,ParentProcessId,CommandLine,@{N='CreationDate';E={$_.CreationDate.ToUniversalTime().ToString('o')}} | ConvertTo-Json -Compress`;
             // Increase maxBuffer just in case
             const stdout = execSync(cmdFind, { encoding: 'utf8', maxBuffer: 1024 * 1024, shell: 'powershell.exe' }).trim();
 
@@ -685,8 +697,15 @@ class WebNNRunner {
 
             const parsed = JSON.parse(stdout);
             const processes = Array.isArray(parsed) ? parsed : [parsed];
+            const root = processes.find(p => p.ProcessId === this.browserRootPid);
+            if (!root || root.CreationDate !== this.browserRootCreationDate) {
+                throw new Error(`Test browser root (PID: ${this.browserRootPid}) exited or its creation time changed; cannot verify its GPU process`);
+            }
+            // Both timestamps use UTC round-trip format, preserving sub-millisecond precision.
             const gpuProcess = processes.find(p =>
                 p.ParentProcessId === this.browserRootPid &&
+                typeof p.CreationDate === 'string' &&
+                p.CreationDate >= this.browserRootCreationDate &&
                 p.CommandLine && p.CommandLine.includes('--type=gpu-process'));
 
             if (!gpuProcess) {
@@ -1824,4 +1843,4 @@ class WebNNPerfCollector {
   }
 }
 
-module.exports = { WebNNRunner, WebNNPerfCollector, killOwnBrowserProcesses, findBrowserRootPid, launchBrowser, get_gpu_info, get_cpu_info, get_npu_info, escapeHtml, safeHttpUrl, formatTextResult, assertTestResults };
+module.exports = { WebNNRunner, WebNNPerfCollector, killOwnBrowserProcesses, findBrowserRootProcess, launchBrowser, get_gpu_info, get_cpu_info, get_npu_info, escapeHtml, safeHttpUrl, formatTextResult, assertTestResults };
